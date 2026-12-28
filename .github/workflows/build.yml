@@ -1,0 +1,56 @@
+name: Build
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*'] # publishes a release
+  pull_request:
+
+# A newer push replaces a build that's still running
+concurrency:
+  group: ${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # Fails if a library has a known security hole
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo install cargo-audit --locked
+      - run: cargo audit
+
+  windows:
+    needs: audit
+    runs-on: windows-latest
+    permissions:
+      contents: write # to publish the installer
+    env:
+      AWS_LC_SYS_PREBUILT_NASM: 1 # these machines don't have the NASM assembler
+      RUSTFLAGS: -C target-feature=+crt-static # so PCs don't need the Visual C++ runtime
+    steps:
+      - uses: actions/checkout@v7
+      - if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          [[ $(cargo pkgid) == *[@#]"${GITHUB_REF_NAME#v}" ]] || { echo "::error::Tag $GITHUB_REF_NAME doesn't match the version in Cargo.toml"; exit 1; }
+      # That test needs a security chip
+      - run: cargo test --release --locked -- --skip chip_locks_and_unlocks
+      - run: cargo build --release --locked
+      - name: Make the installer
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json).packages[0].version
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DVersion=$version" "/DExe=target\release\shessh.exe" installer.iss
+      # Every build can be tried from its page on GitHub
+      - uses: actions/upload-artifact@v7
+        with:
+          name: SheSSH-Setup
+          path: SheSSH-Setup.exe
+          retention-days: 14
+      - if: github.ref_type == 'tag'
+        shell: bash
+        run: gh release create "$GITHUB_REF_NAME" SheSSH-Setup.exe --verify-tag --title "SheSSH ${GITHUB_REF_NAME#v}" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
