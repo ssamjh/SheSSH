@@ -9,9 +9,10 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime};
 
 use gpui::{
-    AnyElement, App, ClickEvent, ClipboardItem, Context, DragMoveEvent, ElementId, Entity, ExternalPaths, FocusHandle,
-    Focusable, KeyDownEvent, Modifiers, MouseButton, NavigationDirection, PathPromptOptions, PlatformInput, Role,
-    ScrollStrategy, SharedString, UniformListScrollHandle, Window, div, img, prelude::*, px, rgb, uniform_list,
+    AnyElement, App, ClickEvent, ClipboardItem, Context, DragMoveEvent, ElementId, Entity, EventEmitter, ExternalPaths,
+    FocusHandle, Focusable, KeyDownEvent, Modifiers, MouseButton, NavigationDirection, PathPromptOptions,
+    PlatformInput, Role, ScrollStrategy, SharedString, UniformListScrollHandle, Window, div, img, prelude::*, px, rgb,
+    uniform_list,
 };
 use gpui_component::WindowExt;
 use gpui_component::button::{Button, ButtonVariants};
@@ -53,6 +54,9 @@ pub struct FilesView {
     /// Missing until the first one has opened.
     folder: Option<Remote>,
     entries: Vec<Entry>,
+    /// Whether names starting with a dot are shown, and how many in this folder aren't.
+    show_hidden: bool,
+    hidden: usize,
     sort: (Column, bool),
     back: Vec<Remote>,
     forward: Vec<Remote>,
@@ -181,11 +185,17 @@ enum Way {
 
 struct DraggedFiles;
 
+/// Asks for files starting with a dot to be shown or not, in every tab.
+pub struct ShowHidden(pub bool);
+
+impl EventEmitter<ShowHidden> for FilesView {}
+
 impl FilesView {
     pub fn new(
         terminal: Entity<TerminalView>,
         link: Arc<Link>,
         runtime: tokio::runtime::Handle,
+        show_hidden: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -205,6 +215,8 @@ impl FilesView {
             runtime,
             folder: None,
             entries: Vec::new(),
+            show_hidden,
+            hidden: 0,
             sort: (Column::Name, false),
             back: Vec::new(),
             forward: Vec::new(),
@@ -341,7 +353,12 @@ impl FilesView {
             }
             _ => {}
         }
+        let all = entries.len();
         self.entries = entries;
+        if !self.show_hidden {
+            self.entries.retain(|entry| !entry.name.starts_with(b"."));
+        }
+        self.hidden = all - self.entries.len();
         self.sort_entries();
         if let Some(old) = old {
             self.selected.clear();
@@ -352,10 +369,10 @@ impl FilesView {
                 let name = Remote::from(old.rsplit(|&byte| byte == b'/').next().unwrap_or_default());
                 self.select_name(name);
             }
-        } else {
-            let there: HashSet<&Remote> = self.entries.iter().map(|entry| &entry.name).collect();
-            self.selected.retain(|name| there.contains(name));
         }
+        // Some may have gone, or be hidden.
+        let there: HashSet<&Remote> = self.entries.iter().map(|entry| &entry.name).collect();
+        self.selected.retain(|name| there.contains(name));
         if !self.address_focused(window, cx) {
             self.show_address(window, cx);
         }
@@ -364,6 +381,12 @@ impl FilesView {
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let folder = self.folder.clone().unwrap_or(".".into());
         self.go(folder, Way::Refresh, window, cx);
+    }
+
+    pub fn set_show_hidden(&mut self, show: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_hidden = show;
+        self.refresh(window, cx);
+        cx.notify();
     }
 
     fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -983,6 +1006,10 @@ impl FilesView {
                         .on_click(cx.listener(move |this, _, window, cx| action(this, window, cx)))
                 })
         };
+        let (eye, hidden) = match self.show_hidden {
+            true => ("\u{e7b3}", "Hide names starting with a dot"),
+            false => ("\u{ed1a}", "Show names starting with a dot"),
+        };
         div()
             .flex()
             .flex_none()
@@ -1001,6 +1028,7 @@ impl FilesView {
                 window,
                 cx,
             )))
+            .child(tool(eye, hidden, true, |this, _, cx| cx.emit(ShowHidden(!this.show_hidden))))
             .child(tool("\u{e8f4}", "New folder", true, Self::new_folder))
             .child(tool("\u{e898}", "Upload files", true, |this, window, cx| this.pick_upload(false, window, cx)))
             .child(tool("\u{e896}", "Download", some, |this, window, cx| this.download(this.chosen(), window, cx)))
@@ -1299,6 +1327,9 @@ impl FilesView {
 
     fn render_status(&self) -> impl IntoElement + use<> {
         let mut text = count(self.entries.len(), "item");
+        if self.hidden > 0 {
+            text += &format!(", {} hidden", self.hidden);
+        }
         if !self.selected.is_empty() {
             let chosen = self.entries.iter().filter(|entry| self.selected.contains(&entry.name));
             let size: u64 = chosen.filter(|entry| !entry.folder).map(|entry| entry.size).sum();

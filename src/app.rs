@@ -15,7 +15,7 @@ use gpui_component::tooltip::Tooltip;
 use gpui_component::{Icon, IconName, Theme, ThemeMode, WindowExt};
 
 use crate::connections::{Connections, Id, Kind, Place, SignIn};
-use crate::files::FilesView;
+use crate::files::{FilesView, ShowHidden};
 use crate::form::Form;
 use crate::keys::Locked;
 use crate::sftp::{self, Link};
@@ -324,7 +324,21 @@ impl Main {
         let target = Arc::new(Mutex::new(target));
         let link = files.then(Arc::<Link>::default);
         let view = cx.new(|cx| TerminalView::new(target.clone(), link.clone(), &self.runtime, cx));
-        let files = link.map(|link| cx.new(|cx| FilesView::new(view.clone(), link, self.runtime.clone(), window, cx)));
+        let show_hidden = self.all().local.show_hidden;
+        let files = link
+            .map(|link| cx.new(|cx| FilesView::new(view.clone(), link, self.runtime.clone(), show_hidden, window, cx)));
+        if let Some(files) = &files {
+            cx.subscribe_in(files, window, |this, _, &ShowHidden(show), window, cx| {
+                if let Some(vault) = &mut this.vault {
+                    vault.connections.local.show_hidden = show;
+                    this.save(cx);
+                }
+                for files in this.tabs.iter().filter_map(Tab::files) {
+                    files.update(cx, |files, cx| files.set_show_hidden(show, window, cx));
+                }
+            })
+            .detach();
+        }
         cx.observe(&view, |this, view, cx| {
             // Waits its turn while the vault's locks are being changed.
             if this.vault.is_some()

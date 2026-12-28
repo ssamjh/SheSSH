@@ -48,6 +48,10 @@ pub struct Local {
     pub sync: Option<SyncTo>,
     /// Names of the keys the vault had before its recovery code was replaced.
     pub retired_keys: Vec<[u8; 8]>,
+    /// Whether to show files on servers whose names start with a dot. Left out while it's off, so
+    /// that version 0.1.0 can still open the vault.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub show_hidden: bool,
 }
 
 /// Where this PC leaves its copy for the others, and finds theirs.

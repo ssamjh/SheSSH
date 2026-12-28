@@ -16,7 +16,7 @@ Windows may warn about an unknown publisher, because the installer isn't signed.
 - **Folders:** set a port, username or sign-in on a folder, and everything inside uses it, however deep. Any folder or server can set its own instead.
 - **Keys:** import PuTTY (`.ppk`) and OpenSSH keys in **Settings**.
 - **Terminal:** selecting copies and right-click pastes, like PuTTY.
-- **Files:** right-click a server and choose **Browse files**. Drag files between it and File Explorer, or use the buttons and right-click menu. It works over SFTP, so the server needs nothing extra.
+- **Files:** right-click a server and choose **Browse files**. Drag files between it and File Explorer, or use the buttons and right-click menu. Names starting with a dot are hidden until you click the eye button. It works over SFTP, so the server needs nothing extra.
 - **Editing:** double-click a file to open it in your text editor, the program Windows opens `.txt` files with. Each time you save, it goes back to the server.
 - **Connection quality:** the bars on a connected server show its latency. Hover for the exact time.
 - **Dropped connections** come back by themselves for about 8 minutes. After that, press Enter.
