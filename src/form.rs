@@ -176,7 +176,7 @@ impl Main {
         self.close_active(window, cx);
         self.selected = saved;
         if let Some(id) = saved.filter(|_| connect && is_connection) {
-            self.connect(id, window, cx);
+            self.connect(id, false, window, cx);
         }
     }
 

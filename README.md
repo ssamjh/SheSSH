@@ -1,6 +1,6 @@
 # <img src="assets/icon.svg" width="32" alt=""> SheSSH
 
-A fast SSH connection manager for Windows. Servers in folders on the left, tabs along the top, and your keys and passwords in an encrypted vault.
+A fast SSH connection manager for Windows. Servers in folders on the left, tabs along the top, and your keys and passwords in an encrypted vault. Files copy by dragging them in and out.
 
 ![SheSSH with servers in folders](assets/screenshot.png)
 
@@ -16,10 +16,16 @@ Windows may warn about an unknown publisher, because the installer isn't signed.
 - **Folders:** set a port, username or sign-in on a folder, and everything inside uses it, however deep. Any folder or server can set its own instead.
 - **Keys:** import PuTTY (`.ppk`) and OpenSSH keys in **Settings**.
 - **Terminal:** selecting copies and right-click pastes, like PuTTY.
+- **Files:** right-click a server and choose **Browse files**. Drag files between it and File Explorer, or use the buttons and right-click menu. It works over SFTP, so the server needs nothing extra.
+- **Editing:** double-click a file to open it in your text editor, the program Windows opens `.txt` files with. Each time you save, it goes back to the server.
 - **Connection quality:** the bars on a connected server show its latency. Hover for the exact time.
 - **Dropped connections** come back by themselves for about 8 minutes. After that, press Enter.
 
-There's no file transfer, port forwarding or jump host support yet.
+There's no port forwarding or jump host support yet.
+
+A file being copied is called `name.transfer` until it's complete, so a copy that gets cut off doesn't damage the file it was replacing. If the connection drops halfway through an upload, that part can stay on the server until you try again or delete it. The one exception is saving an edited file that belongs to another user, or in a folder you can't add files to. That's written to directly, so its owner stays the same.
+
+While a file is being edited, a copy of it is in your temporary files folder. Closing the tab deletes it, so finish editing first.
 
 ## Security
 
@@ -62,6 +68,10 @@ To release, set `version` in `Cargo.toml`, run `cargo check` to update `Cargo.lo
 | `src/connections.rs` | Folders, servers, inheritance and merging. No window or network, so it's easy to test |
 | `src/ssh.rs` | Connecting, signing in, reconnecting and latency |
 | `src/terminal.rs` | Drawing the terminal, and its keyboard and mouse |
+| `src/sftp.rs` | Listing, copying and deleting files on a server |
+| `src/files.rs` | The file browser |
+| `src/dragout.rs` | Dragging files out to File Explorer |
+| `src/explorer.rs` | Windows' own file icons and dates, and opening the text editor |
 | `src/app.rs` | The window and its tabs |
 | `src/sidebar.rs`, `form.rs`, `settings.rs`, `keys.rs`, `unlock.rs` | The rest of the window |
 | `src/updates.rs` | Looking for a new version |

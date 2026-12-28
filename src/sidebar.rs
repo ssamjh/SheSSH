@@ -107,7 +107,7 @@ impl Main {
         match clicks {
             2 if is_folder => self.toggle_folder(id, cx),
             1 => {
-                if let Some(tab) = self.terminal_tab(id) {
+                if let Some(tab) = self.terminal_tab(id).or(self.files_tab(id)) {
                     self.activate(tab, window, cx);
                 }
             }
@@ -384,18 +384,22 @@ fn slot() -> Div {
     div().flex().flex_none().items_center().justify_center().w(px(16.))
 }
 
-pub fn item(
+pub fn item<T: 'static>(
     label: impl Into<SharedString>,
-    main: &Entity<Main>,
-    action: impl Fn(&mut Main, &mut Window, &mut Context<Main>) + 'static,
+    view: &Entity<T>,
+    action: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
 ) -> PopupMenuItem {
-    let main = main.clone();
-    PopupMenuItem::new(label).on_click(move |_, window, cx| main.update(cx, |main, cx| action(main, window, cx)))
+    let view = view.clone();
+    PopupMenuItem::new(label).on_click(move |_, window, cx| view.update(cx, |view, cx| action(view, window, cx)))
 }
 
 fn connect_item(menu: PopupMenu, main: &Entity<Main>, id: Id, open: bool) -> PopupMenu {
     let label = if open { "Open another session" } else { "Connect" };
-    menu.item(item(label, main, move |main, window, cx| main.connect(id, window, cx)))
+    menu.item(item(label, main, move |main, window, cx| main.connect(id, false, window, cx))).item(item(
+        "Browse files",
+        main,
+        move |main, window, cx| main.show_files(id, window, cx),
+    ))
 }
 
 fn edit_items(menu: PopupMenu, main: &Entity<Main>, id: Id, known: bool) -> PopupMenu {

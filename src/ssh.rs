@@ -1,4 +1,5 @@
 //! One SSH session: connects, signs in, then feeds the server's output into a [`Screen`].
+//! A files tab signs in the same way, but gets a [`Link`] to the server's files instead of a shell.
 //! Questions such as passphrases are asked in the terminal itself, the way PuTTY does it.
 
 use std::borrow::Cow;
@@ -15,13 +16,14 @@ use russh::client::{self, AuthResult, KeyboardInteractiveAuthResponse};
 use russh::keys::{
     Algorithm, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate, known_hosts,
 };
-use russh::{ChannelMsg, MethodKind};
+use russh::{Channel, ChannelMsg, MethodKind};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::{Mutex, Notify};
 use zeroize::Zeroizing;
 
 use crate::connections;
+use crate::sftp::{self, Link};
 
 /// How many times to ask for a password.
 const ATTEMPTS: usize = 3;
@@ -87,7 +89,7 @@ impl EventListener for Replies {
 pub struct Screen {
     pub term: FairMutex<Term<Replies>>,
     pub changed: Notify,
-    /// Signed in, with a shell open.
+    /// Signed in, with a shell open or its files ready.
     pub connected: AtomicBool,
     /// The last round trip to the server, in milliseconds. If an answer is overdue, how late it is so far.
     pub latency: AtomicU32,
@@ -276,14 +278,18 @@ enum End {
 }
 
 /// Runs until the window closes. Lost connections come back by themselves, and others when asked.
-pub async fn run(target: SharedTarget, screen: Arc<Screen>, input: UnboundedReceiver<Input>) {
+/// Given a `link`, it opens that instead of a shell.
+pub async fn run(target: SharedTarget, screen: Arc<Screen>, input: UnboundedReceiver<Input>, link: Option<Arc<Link>>) {
     let console = Arc::new(Mutex::new(Console { screen: screen.clone(), input, parser: Processor::new() }));
     // While getting a lost connection back, how many times that has failed.
     let mut retry: Option<usize> = None;
     loop {
         let latest = target.lock().unwrap().clone();
         let started = Instant::now();
-        let end = session(latest, &screen, &console, retry.is_some()).await;
+        let end = session(latest, &screen, &console, link.as_deref(), retry.is_some()).await;
+        if let Some(link) = &link {
+            *link.lock().unwrap() = None;
+        }
         let mut console = console.lock().await;
         screen.connected.store(false, Ordering::Relaxed);
         let failures = match (&end, retry) {
@@ -341,7 +347,7 @@ fn explain(error: &(dyn std::error::Error + Send + Sync + 'static)) -> String {
         }
         Some(ConnectionTimeout | KeepaliveTimeout | InactivityTimeout) => "The server stopped answering.".into(),
         Some(ChannelOpenFailure(_) | RequestDenied) => {
-            "You're signed in, but the server refused to open a shell.".into()
+            "You're signed in, but the server refused to go any further.".into()
         }
         _ => error.to_string(),
     }
@@ -379,7 +385,13 @@ fn preferred_keys(known: &str) -> Vec<Algorithm> {
     algorithms
 }
 
-async fn session(target: Target, screen: &Arc<Screen>, console: &Arc<Mutex<Console>>, quiet: bool) -> Result<End> {
+async fn session(
+    target: Target,
+    screen: &Arc<Screen>,
+    console: &Arc<Mutex<Console>>,
+    link: Option<&Link>,
+    quiet: bool,
+) -> Result<End> {
     let key = match &target.sign_in {
         SignIn::Key(key) => Some(unlock(key.clone()).await?),
         _ => None,
@@ -434,6 +446,9 @@ async fn session(target: Target, screen: &Arc<Screen>, console: &Arc<Mutex<Conso
 
     let channel = session.channel_open_session().await?;
     let mut console = console.lock().await;
+    if let Some(link) = link {
+        return share_files(&session, channel, screen, &mut console, link).await;
+    }
     let (columns, lines) = {
         let term = console.screen.term.lock();
         (term.columns() as u32, term.screen_lines() as u32)
@@ -445,7 +460,11 @@ async fn session(target: Target, screen: &Arc<Screen>, console: &Arc<Mutex<Conso
     console.write_untrusted(&format!("Connected to {} as {username}\n", target.host));
     screen.latency.store(NOT_TIMED, Ordering::Relaxed);
     screen.connected.store(true, Ordering::Relaxed);
-    let timing = time_round_trips(&session, screen);
+    // Once the connection ends there may still be output to show, so the channel decides when it's over.
+    let timing = async {
+        time_round_trips(&session, screen).await;
+        std::future::pending::<()>().await
+    };
     tokio::pin!(timing);
     let mut exited = false;
     let (mut output, server) = channel.split();
@@ -483,7 +502,37 @@ async fn session(target: Target, screen: &Arc<Screen>, console: &Arc<Mutex<Conso
     }
 }
 
-/// Never finishes. Runs alongside the session, for as long as that lasts.
+/// Lends out the server's files for as long as the connection lasts.
+async fn share_files(
+    session: &client::Handle<Verifier>,
+    mut channel: Channel<client::Msg>,
+    screen: &Screen,
+    console: &mut Console,
+    link: &Link,
+) -> Result<End> {
+    channel.request_subsystem(true, "sftp").await?;
+    loop {
+        match channel.wait().await {
+            Some(ChannelMsg::Success) => break,
+            Some(ChannelMsg::Failure | ChannelMsg::Close) => {
+                return Err("You're signed in, but this server doesn't offer file transfers (SFTP).".into());
+            }
+            None => return Ok(End::Lost),
+            Some(_) => {}
+        }
+    }
+    *link.lock().unwrap() = Some(Arc::new(sftp::start(channel.into_stream()).await?));
+    screen.latency.store(NOT_TIMED, Ordering::Relaxed);
+    screen.connected.store(true, Ordering::Relaxed);
+    screen.changed.notify_one();
+    let window_closed = async { while console.input.recv().await.is_some() {} };
+    tokio::select! {
+        () = time_round_trips(session, screen) => Ok(End::Lost),
+        () = window_closed => Ok(End::Closed),
+    }
+}
+
+/// Runs alongside the session, until the connection ends.
 async fn time_round_trips(session: &client::Handle<Verifier>, screen: &Screen) {
     let show = |started: Instant| {
         let now = started.elapsed().as_millis() as u32;
@@ -499,8 +548,7 @@ async fn time_round_trips(session: &client::Handle<Verifier>, screen: &Screen) {
             tokio::select! {
                 answer = &mut answer => match answer {
                     Ok(()) => break,
-                    // The session is over, which the caller finds out for itself.
-                    Err(_) => return std::future::pending().await,
+                    Err(_) => return,
                 },
                 () = tokio::time::sleep(Duration::from_secs(1)) => show(started),
             }
@@ -755,7 +803,7 @@ mod tests {
         let username = Some("sam".into());
         let target = Target { host: "127.0.0.1".into(), port, username, sign_in: SignIn::Ask, known_key: None };
         let target = Arc::new(std::sync::Mutex::new(target));
-        let task = tokio::spawn(run(target.clone(), screen.clone(), receiver));
+        let task = tokio::spawn(run(target.clone(), screen.clone(), receiver, None));
         let send = |text: &str| sender.send(Input::Data(text.into())).unwrap();
 
         // Refusing an unknown server must stop before any password is asked for.
@@ -827,7 +875,7 @@ mod tests {
         let (sender, receiver) = unbounded_channel();
         let screen = Arc::new(Screen::new(sender));
         screen.term.lock().resize(TermSize::new(200, 24));
-        let task = tokio::spawn(run(Arc::new(std::sync::Mutex::new(target)), screen.clone(), receiver));
+        let task = tokio::spawn(run(Arc::new(std::sync::Mutex::new(target)), screen.clone(), receiver, None));
         wait_for(&screen, "Press Enter to reconnect.").await;
         task.abort();
         let term = screen.term.lock();

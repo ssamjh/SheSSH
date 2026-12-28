@@ -11,16 +11,40 @@ publish = false
 [dependencies]
 alacritty_terminal = "0.26"
 chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 gpui = "=0.3.0"
 gpui-component = "=1.1.0"
 gpui-kit-assets = "=1.1.0"
 gpui_platform = "=0.3.0"
+image = { version = "0.25", default-features = false }
 russh = "0.67"
+russh-sftp = { version = "4", features = ["raw-string"] } # names don't have to be valid text
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
-tokio = { version = "1.55.0", features = ["rt-multi-thread", "net", "sync", "macros", "time"] }
-windows = { version = "0.62.2", features = ["Foundation", "Security_Credentials", "Security_Cryptography", "Storage_Streams", "Web_Http", "Web_Http_Headers", "Win32_Foundation", "Win32_Security_Cryptography", "Win32_UI_WindowsAndMessaging"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "fs", "io-util", "net", "sync", "macros", "time"] }
+windows = { version = "0.62.2", features = [
+    "Foundation",
+    "Security_Credentials",
+    "Security_Cryptography",
+    "Storage_Streams",
+    "Web_Http",
+    "Web_Http_Headers",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-core = "0.62.2"
 zeroize = { version = "1.9.2", features = ["serde"] }
 
 [build-dependencies]

@@ -15,8 +15,10 @@ use gpui_component::tooltip::Tooltip;
 use gpui_component::{Icon, IconName, Theme, ThemeMode, WindowExt};
 
 use crate::connections::{Connections, Id, Kind, Place, SignIn};
+use crate::files::FilesView;
 use crate::form::Form;
 use crate::keys::Locked;
+use crate::sftp::{self, Link};
 use crate::ssh::{self, SharedTarget, Target};
 use crate::terminal::TerminalView;
 use crate::unlock::Stage;
@@ -131,18 +133,31 @@ struct Tab {
     page: Page,
 }
 
+impl Tab {
+    fn files(&self) -> Option<&Entity<FilesView>> {
+        match &self.page {
+            Page::Terminal { files, .. } => files.as_ref(),
+            _ => None,
+        }
+    }
+}
+
 enum Page {
-    /// The latency is there while it's connected.
+    /// The latency is there while it's connected. With files, it shows those instead of a shell.
     Terminal {
         item: Id,
         name: SharedString,
         target: SharedTarget,
         view: Entity<TerminalView>,
+        files: Option<Entity<FilesView>>,
         latency: Option<u32>,
     },
     Form(Box<Form>),
     Settings,
 }
+
+/// Stands for the drawn folder in a files tab.
+const FILES: &str = "";
 
 struct DraggedTab(usize);
 
@@ -303,11 +318,13 @@ impl Main {
 
     // ---- Tabs
 
-    pub fn connect(&mut self, item: Id, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn connect(&mut self, item: Id, files: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(target) = find_target(self.all(), item) else { return };
         let name = self.all().item(item).map(|item| item.name.clone()).unwrap_or_default().into();
         let target = Arc::new(Mutex::new(target));
-        let view = cx.new(|cx| TerminalView::new(target.clone(), &self.runtime, cx));
+        let link = files.then(Arc::<Link>::default);
+        let view = cx.new(|cx| TerminalView::new(target.clone(), link.clone(), &self.runtime, cx));
+        let files = link.map(|link| cx.new(|cx| FilesView::new(view.clone(), link, self.runtime.clone(), window, cx)));
         cx.observe(&view, |this, view, cx| {
             // Waits its turn while the vault's locks are being changed.
             if this.vault.is_some()
@@ -327,19 +344,34 @@ impl Main {
             }
         })
         .detach();
-        self.add_tab(Page::Terminal { item, name, target, view, latency: None }, window, cx);
+        self.add_tab(Page::Terminal { item, name, target, view, files, latency: None }, window, cx);
     }
 
     /// Goes to the connection's tab, or connects if it hasn't got one.
     pub fn show_or_connect(&mut self, item: Id, window: &mut Window, cx: &mut Context<Self>) {
         match self.terminal_tab(item) {
             Some(tab) => self.activate(tab, window, cx),
-            None => self.connect(item, window, cx),
+            None => self.connect(item, false, window, cx),
+        }
+    }
+
+    pub fn show_files(&mut self, item: Id, window: &mut Window, cx: &mut Context<Self>) {
+        match self.files_tab(item) {
+            Some(tab) => self.activate(tab, window, cx),
+            None => self.connect(item, true, window, cx),
         }
     }
 
     pub fn terminal_tab(&self, id: Id) -> Option<usize> {
-        let mut tabs = self.tabs.iter().filter(|tab| matches!(tab.page, Page::Terminal { item, .. } if item == id));
+        self.find_tab(|page| matches!(page, Page::Terminal { item, files: None, .. } if *item == id))
+    }
+
+    pub fn files_tab(&self, id: Id) -> Option<usize> {
+        self.find_tab(|page| matches!(page, Page::Terminal { item, files: Some(_), .. } if *item == id))
+    }
+
+    fn find_tab(&self, wanted: impl Fn(&Page) -> bool) -> Option<usize> {
+        let mut tabs = self.tabs.iter().filter(|tab| wanted(&tab.page));
         let first = tabs.next()?.id;
         // Clicking the server you're already looking at shouldn't jump to its other tab.
         Some(tabs.find(|tab| Some(tab.id) == self.active).map_or(first, |tab| tab.id))
@@ -388,9 +420,10 @@ impl Main {
         self.active = Some(id);
         self.tab_scroll.scroll_to_item(at);
         match &self.tabs[at].page {
-            Page::Terminal { item, view, .. } => {
+            Page::Terminal { item, view, files, .. } => {
                 self.selected = Some(*item);
-                view.focus_handle(cx).focus(window, cx);
+                let focus = files.as_ref().map_or_else(|| view.focus_handle(cx), |files| files.focus_handle(cx));
+                focus.focus(window, cx);
             }
             Page::Form(form) => form.name.focus_handle(cx).focus(window, cx),
             Page::Settings => self.tree_focus.focus(window, cx),
@@ -402,6 +435,23 @@ impl Main {
         if let Some(active) = self.active {
             self.close(active, window, cx);
         }
+    }
+
+    /// Closes a tab, but asks first if that would cut something off.
+    fn try_close(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let files = self.tabs.iter().filter(|tab| tab.id == id).find_map(Tab::files).map(|files| files.read(cx));
+        let unsaved = files.map(FilesView::unsaved).unwrap_or_default();
+        let (title, description, action) = if !unsaved.is_empty() {
+            (unsaved_title(&unsaved), UNSAVED, "Close anyway")
+        } else if files.is_some_and(FilesView::is_copying) {
+            ("Stop copying?".into(), "The files that haven't finished won't be there.", "Stop and close")
+        } else {
+            return self.close(id, window, cx);
+        };
+        let this = cx.entity();
+        confirm(title, description, action, window, cx, move |window, cx| {
+            this.update(cx, |this, cx| this.close(id, window, cx));
+        });
     }
 
     fn close(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -441,18 +491,17 @@ impl Main {
 
     fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let open = self.tabs.iter().filter(|tab| matches!(tab.page, Page::Terminal { latency: Some(_), .. })).count();
-        if open == 0 {
-            return true;
-        }
+        let unsaved: Vec<_> =
+            self.tabs.iter().filter_map(Tab::files).flat_map(|files| files.read(cx).unsaved()).collect();
+        let (title, description) = match open {
+            _ if !unsaved.is_empty() => (unsaved_title(&unsaved), UNSAVED),
+            0 => return true,
+            1 => ("Close the connected session?".into(), "Anything still running there may stop."),
+            _ => (format!("Close {open} connected sessions?"), "Anything still running there may stop."),
+        };
         if !window.has_active_dialog(cx) {
-            let title = if open == 1 {
-                "Close the connected session?".into()
-            } else {
-                format!("Close {open} connected sessions?")
-            };
-            confirm(title, "Anything still running there may stop.", "Close", window, cx, |window, _| {
-                window.remove_window();
-            });
+            let action = if unsaved.is_empty() { "Close" } else { "Close anyway" };
+            confirm(title, description, action, window, cx, |window, _| window.remove_window());
         }
         false
     }
@@ -463,12 +512,14 @@ impl Main {
         let all = self.all();
         let (id, active) = (tab.id, Some(tab.id) == self.active);
         let (name, glyph, latency) = match &tab.page {
-            Page::Terminal { item, name, latency, .. } => {
-                (all.item(*item).map_or(name.clone(), |item| item.name.clone().into()), None, *latency)
+            Page::Terminal { item, name, latency, files, .. } => {
+                let name = all.item(*item).map_or(name.clone(), |item| item.name.clone().into());
+                (name, files.as_ref().map(|_| FILES), *latency)
             }
             Page::Form(form) => (form.title(all), Some("\u{e70f}"), None),
             Page::Settings => ("Settings".into(), Some("\u{e713}"), None),
         };
+        let snag = tab.files().is_some_and(|files| files.read(cx).has_snag());
         div()
             .id(("tab", id))
             .group("tab")
@@ -488,6 +539,8 @@ impl Main {
             .aria_label(describe_connection(&name, latency))
             .aria_selected(active)
             .map(|tab| match (glyph, latency) {
+                (Some(FILES), _) if snag => tab.child(folder_icon(rgb(DANGER))),
+                (Some(FILES), latency) => tab.child(folder_icon(rgb(if latency.is_some() { LIVE } else { DIM }))),
                 (Some(glyph), _) => tab.child(icon(glyph).flex_none().text_size(px(13.))),
                 (None, Some(latency)) => tab.child(signal(latency)),
                 (None, None) => tab.child(terminal_icon(DIM)),
@@ -504,7 +557,7 @@ impl Main {
                     .aria_label("Close tab")
                     .child(icon("\u{e8bb}").text_size(px(8.)))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, window, cx| this.close(id, window, cx))),
+                    .on_click(cx.listener(move |this, _, window, cx| this.try_close(id, window, cx))),
             )
             .on_mouse_down(
                 MouseButton::Left,
@@ -516,7 +569,7 @@ impl Main {
             )
             .on_aux_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                 if event.is_middle_click() {
-                    this.close(id, window, cx);
+                    this.try_close(id, window, cx);
                 }
             }))
             .on_drag(DraggedTab(id), |_, _, _, cx| cx.new(|_| gpui::EmptyView))
@@ -535,6 +588,7 @@ impl Main {
 
     fn render_page(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         match self.tabs.iter().find(|tab| Some(tab.id) == self.active).map(|tab| &tab.page) {
+            Some(Page::Terminal { files: Some(files), .. }) => files.clone().into_any_element(),
             Some(Page::Terminal { view, .. }) => view.clone().into_any_element(),
             Some(Page::Form(form)) => self.render_form(form, window, cx).into_any_element(),
             Some(Page::Settings) => self.render_settings(window, cx).into_any_element(),
@@ -585,6 +639,7 @@ impl Main {
                         .child(div().w(px(94.)).flex_none().text_color(rgb(DIM)).child(label))
                         .child(div().flex_1().min_w_0().truncate().child(value))
                 };
+                let mut browse = None;
                 let action = match &item.kind {
                     Kind::Connection { host } => {
                         let settings = all.effective(id);
@@ -593,6 +648,12 @@ impl Main {
                             .child(detail("Port", settings.port.0.to_string().into()))
                             .child(detail("Username", settings.username.0.unwrap_or("Ask me").to_owned().into()))
                             .child(detail("Sign in with", self.describe_sign_in(settings.sign_in.0)));
+                        browse = Some(
+                            Button::new("browse")
+                                .outline()
+                                .label("Browse files")
+                                .on_click(cx.listener(move |this, _, window, cx| this.show_files(id, window, cx))),
+                        );
                         Button::new("connect")
                             .primary()
                             .label("Connect")
@@ -606,7 +667,7 @@ impl Main {
                     }
                 };
                 panel.child(
-                    div().flex().gap(px(8.)).mt(px(18.)).child(action).child(
+                    div().flex().gap(px(8.)).mt(px(18.)).child(action).children(browse).child(
                         Button::new("edit")
                             .outline()
                             .label("Edit")
@@ -744,7 +805,11 @@ impl Render for Main {
             .text_size(px(13.))
             .on_action(cx.listener(|this, _: &NextTab, window, cx| this.step(1, window, cx)))
             .on_action(cx.listener(|this, _: &PreviousTab, window, cx| this.step(-1, window, cx)))
-            .on_action(cx.listener(|this, _: &CloseTab, window, cx| this.close_active(window, cx)))
+            .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
+                if let Some(active) = this.active {
+                    this.try_close(active, window, cx);
+                }
+            }))
             .child(match self.stage {
                 Stage::Open => self.render_open(window, cx).into_any_element(),
                 _ => self.render_unlock(window, cx).into_any_element(),
@@ -791,6 +856,12 @@ pub fn confirm(
                 true
             })
     });
+}
+
+const UNSAVED: &str = "The latest changes haven't reached the server, and will be lost.";
+
+fn unsaved_title(names: &[String]) -> String {
+    format!("Close without saving {}?", sftp::some_of(names))
 }
 
 pub fn app_icon(size: f32) -> Img {

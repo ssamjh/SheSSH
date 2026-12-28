@@ -4,9 +4,13 @@
 mod app;
 mod connections;
 mod device;
+mod dragout;
+mod explorer;
+mod files;
 mod form;
 mod keys;
 mod settings;
+mod sftp;
 mod sidebar;
 mod ssh;
 mod terminal;

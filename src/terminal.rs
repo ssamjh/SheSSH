@@ -19,6 +19,7 @@ use gpui::{
 };
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
+use crate::sftp::Link;
 use crate::ssh::{self, Accepted, Input, Screen, SharedTarget};
 
 const FONT_SIZE: Pixels = px(14.);
@@ -47,10 +48,16 @@ pub struct TerminalView {
 
 impl TerminalView {
     /// Starts connecting straight away. Closing the view ends the session.
-    pub fn new(target: SharedTarget, runtime: &tokio::runtime::Handle, cx: &mut Context<Self>) -> Self {
+    /// Given a `link`, it only signs in and then opens that.
+    pub fn new(
+        target: SharedTarget,
+        link: Option<Arc<Link>>,
+        runtime: &tokio::runtime::Handle,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let (input, receiver) = unbounded_channel();
         let screen = Arc::new(Screen::new(input.clone()));
-        let session = runtime.spawn(ssh::run(target, screen.clone(), receiver));
+        let session = runtime.spawn(ssh::run(target, screen.clone(), receiver, link));
         let installed = cx.text_system().all_font_names();
         let family = ["Cascadia Mono", "Consolas"]
             .into_iter()
