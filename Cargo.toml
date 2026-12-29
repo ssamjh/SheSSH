@@ -1,6 +1,6 @@
 [package]
 name = "shessh"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "A fast SSH connection manager for Windows with an encrypted vault"
 license = "MIT"
