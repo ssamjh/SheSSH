@@ -23,7 +23,7 @@ struct DraggedItem {
 }
 
 /// Follows the mouse while dragging.
-struct DragLabel(SharedString);
+pub struct DragLabel(pub SharedString);
 
 impl Render for DragLabel {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -68,12 +68,20 @@ impl Main {
             (_, count) => format!("Delete {} and the {count} connections in it?", item.name),
         };
         let this = cx.entity();
-        confirm(title, "This can't be undone. Open sessions stay open.", "Delete", window, cx, move |window, cx| {
-            this.update(cx, |this, cx| {
-                this.edit(cx, |all| all.remove(id));
-                this.close_stale_forms(window, cx);
-            });
-        });
+        let action = confirm(
+            title,
+            "This can't be undone. Open sessions stay open.",
+            "Delete",
+            window,
+            cx,
+            move |window, cx| {
+                this.update(cx, |this, cx| {
+                    this.edit(cx, |all| all.remove(id));
+                    this.close_stale_forms(window, cx);
+                });
+            },
+        );
+        action.focus(window, cx);
     }
 
     /// The next connection asks about the server's fingerprint again.
@@ -380,7 +388,7 @@ impl Main {
 }
 
 /// Holds the arrow or the connected dot, so the icons after it line up.
-fn slot() -> Div {
+pub fn slot() -> Div {
     div().flex().flex_none().items_center().justify_center().w(px(16.))
 }
 

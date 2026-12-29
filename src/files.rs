@@ -1,7 +1,7 @@
 //! A server's files, laid out like File Explorer. Files are dragged in and out to copy them.
 
 use std::cell::Cell;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -20,6 +20,7 @@ use gpui_component::dialog::{DialogAction, DialogClose, DialogFooter};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{ContextMenuExt, PopupMenu};
 use gpui_component::progress::Progress as ProgressBar;
+use gpui_component::resizable::{h_resizable, resizable_panel};
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::tooltip::Tooltip;
 use russh_sftp::client::SftpSession;
@@ -29,10 +30,12 @@ use crate::app::{DANGER, DIM, EDGE, FRAME, HOVER, LINE, LIVE, SELECTED, TEXT, co
 use crate::dragout;
 use crate::explorer::{self, show_size, show_time};
 use crate::sftp::{self, Entry, LOST, Link, Outcome, Plan, Progress, Remote, Stamp, some_of};
-use crate::sidebar::item;
+use crate::sidebar::{DragLabel, item, slot};
 use crate::terminal::TerminalView;
 
 const ROW: f32 = 26.;
+/// In a window narrower than this, the tree would leave no room for the files' names.
+const ROOM_FOR_TREE: f32 = 900.;
 /// How far back to look when working out the speed.
 const RECENT: Duration = Duration::from_secs(3);
 const OPENING: &str = "Opening…";
@@ -63,12 +66,17 @@ pub struct FilesView {
     /// Counts the folders asked for, so that a slow answer can't replace a later one.
     asked: usize,
 
+    /// The folders open in the tree, and the ones inside each.
+    branches: HashMap<Remote, Vec<Remote>>,
+    tree_focus: FocusHandle,
+    tree_scroll: UniformListScrollHandle,
+
     selected: HashSet<Remote>,
     /// The last one clicked or moved to, and where a Shift selection starts.
     cursor: Option<Remote>,
     anchor: Option<Remote>,
-    /// While the mouse is down on a row, whether that was selected already.
-    pressed: Option<bool>,
+    /// The row the mouse went down on, and whether it was selected already.
+    pressed: Option<(usize, bool)>,
 
     /// What the server is being waited on for.
     doing: Vec<&'static str>,
@@ -183,7 +191,8 @@ enum Way {
     Refresh,
 }
 
-struct DraggedFiles;
+/// The selected files, with what to call them.
+struct DraggedFiles(SharedString);
 
 /// Asks for files starting with a dot to be shown or not, in every tab.
 pub struct ShowHidden(pub bool);
@@ -221,6 +230,9 @@ impl FilesView {
             back: Vec::new(),
             forward: Vec::new(),
             asked: 0,
+            branches: HashMap::new(),
+            tree_focus: cx.focus_handle(),
+            tree_scroll: UniformListScrollHandle::new(),
             selected: HashSet::new(),
             cursor: None,
             anchor: None,
@@ -263,7 +275,9 @@ impl FilesView {
         if same(&now, &self.sftp) {
             return;
         }
-        let focused = self.focus_handle(cx).contains_focused(window, cx) || self.address_focused(window, cx);
+        let focused = self.focus_handle(cx).contains_focused(window, cx)
+            || self.address_focused(window, cx)
+            || self.tree_focus.is_focused(window);
         self.sftp = now;
         self.asked += 1;
         self.doing.clear();
@@ -337,6 +351,7 @@ impl FilesView {
     }
 
     fn show(&mut self, folder: Remote, entries: Vec<Entry>, way: Way, window: &mut Window, cx: &mut Context<Self>) {
+        let moved = self.folder.as_ref() != Some(&folder);
         let old = self.folder.replace(folder.clone()).filter(|old| *old != folder);
         match way {
             Way::New if old.is_some() => {
@@ -352,6 +367,13 @@ impl FilesView {
                 self.back.extend(old.clone());
             }
             _ => {}
+        }
+        if moved || self.branches.contains_key(&folder) {
+            self.branches.insert(folder.clone(), sftp::folders(&folder, &entries));
+        }
+        if moved {
+            let closed: Vec<_> = sftp::up_from(&folder).filter(|above| !self.branches.contains_key(above)).collect();
+            self.open_branches(closed, true, window, cx);
         }
         let all = entries.len();
         self.entries = entries;
@@ -381,6 +403,10 @@ impl FilesView {
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let folder = self.folder.clone().unwrap_or(".".into());
         self.go(folder, Way::Refresh, window, cx);
+        // The one shown gets its own from that.
+        let open = self.tree_rows().into_iter().map(|(path, _)| path);
+        let open = open.filter(|path| self.branches.contains_key(path) && self.folder.as_ref() != Some(path)).collect();
+        self.open_branches(open, false, window, cx);
     }
 
     pub fn set_show_hidden(&mut self, show: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -433,6 +459,77 @@ impl FilesView {
             _ => typed.as_str().into(),
         };
         self.go(to, Way::New, window, cx);
+    }
+
+    // ---- The tree
+
+    /// The folders showing in the tree, and how deep each one is.
+    fn tree_rows(&self) -> Vec<(Remote, usize)> {
+        let here: Vec<Remote> = self.folder.iter().flat_map(sftp::up_from).collect();
+        let (mut rows, mut waiting) = (Vec::new(), vec![(Remote::from("/"), 0)]);
+        while let Some((path, depth)) = waiting.pop() {
+            if let Some(inside) = self.branches.get(&path) {
+                // The way to the folder shown is there even if it's hidden, or the server won't list it.
+                let way = here.iter().find(|step| **step != path && sftp::parent(step) == path);
+                let unlisted = way.filter(|way| !inside.contains(way));
+                let shown = inside
+                    .iter()
+                    .filter(|path| self.show_hidden || Some(*path) == way || !sftp::file_name(path).starts_with('.'));
+                // The last one in is the first one out.
+                waiting.extend(shown.chain(unlisted).rev().map(|path| (path.clone(), depth + 1)));
+            }
+            rows.push((path, depth));
+        }
+        rows
+    }
+
+    fn place_in_tree(&self, rows: &[(Remote, usize)]) -> Option<usize> {
+        rows.iter().position(|(path, _)| Some(path) == self.folder.as_ref())
+    }
+
+    /// Opens folders in the tree, or looks again in ones that are open. `reveal` scrolls to the folder shown.
+    fn open_branches(&mut self, folders: Vec<Remote>, reveal: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sftp) = self.sftp.clone() else { return };
+        for folder in &folders {
+            self.branches.entry(folder.clone()).or_default();
+        }
+        self.ask(OPENING, sftp::look_in(sftp, folders), window, cx, move |this, found, _, _| {
+            for (folder, inside) in found {
+                // It may have been closed again meanwhile.
+                if let Some(branch) = this.branches.get_mut(&folder) {
+                    *branch = inside;
+                }
+            }
+            if let Some(at) = this.place_in_tree(&this.tree_rows()).filter(|_| reveal) {
+                this.tree_scroll.scroll_to_item(at, ScrollStrategy::Nearest);
+            }
+        });
+    }
+
+    fn toggle_branch(&mut self, folder: &Remote, window: &mut Window, cx: &mut Context<Self>) {
+        if self.branches.remove(folder).is_none() {
+            self.open_branches(vec![folder.clone()], false, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn on_tree_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let rows = self.tree_rows();
+        let (Some(at), false) = (self.place_in_tree(&rows), event.keystroke.modifiers.modified()) else { return };
+        let (folder, open) = (&rows[at].0, self.branches.contains_key(&rows[at].0));
+        let to = match event.keystroke.key.as_str() {
+            "down" => rows.get(at + 1),
+            "up" => at.checked_sub(1).and_then(|at| rows.get(at)),
+            "right" if !open => return self.toggle_branch(folder, window, cx),
+            "left" if open => return self.toggle_branch(folder, window, cx),
+            "left" | "backspace" => return self.go_up(window, cx),
+            "f5" => return self.refresh(window, cx),
+            _ => return,
+        };
+        if let Some((folder, _)) = to {
+            self.go(folder.clone(), Way::New, window, cx);
+        }
+        cx.stop_propagation();
     }
 
     // ---- Selecting
@@ -506,7 +603,7 @@ impl FilesView {
             if let Some(entry) = self.entries.get(at).cloned() {
                 self.open(entry, window, cx);
             }
-        } else if self.pressed.take() == Some(true) {
+        } else if let Some((_, true)) = self.pressed.take() {
             self.select(at, event.modifiers());
         }
         cx.notify();
@@ -543,6 +640,7 @@ impl FilesView {
             "f5" => self.refresh(window, cx),
             "f2" => self.rename(window, cx),
             "delete" => self.delete(window, cx),
+            "escape" if cx.stop_active_drag(window) => {}
             "enter" => match <[Entry; 1]>::try_from(chosen()) {
                 Ok([entry]) => self.open(entry, window, cx),
                 Err(entries) => self.download(entries, window, cx),
@@ -639,7 +737,7 @@ impl FilesView {
             "This can't be undone."
         };
         let this = cx.entity();
-        confirm(title, description, "Delete", window, cx, move |window, cx| {
+        let action = confirm(title, description, "Delete", window, cx, move |window, cx| {
             this.update(cx, |this, cx| {
                 let Some(sftp) = this.sftp.clone() else { return };
                 let work = sftp::delete(sftp, folder.clone(), chosen.clone());
@@ -649,6 +747,41 @@ impl FilesView {
                 });
             });
         });
+        action.focus(window, cx);
+    }
+
+    /// Moves the selected files to another folder on the server.
+    fn move_to(&mut self, into: Remote, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(sftp), Some(from)) = (self.sftp.clone(), self.folder.clone()) else { return };
+        let names: Vec<_> = self.chosen().into_iter().map(|entry| entry.name).collect();
+        let inside_itself = sftp::up_from(&into).any(|above| names.iter().any(|name| from.join(name) == above));
+        if names.is_empty() || into == from || inside_itself {
+            return;
+        }
+        let done = format!("Moved {} to {}", count(names.len(), "item"), folder_name(&into));
+        self.ask("Moving…", sftp::move_to(sftp, from, names, into), window, cx, move |this, result, window, cx| {
+            match result {
+                Ok(()) => this.note = Some(done.into()),
+                Err(why) => this.problem = Some(format!("Not everything was moved. {why}").into()),
+            }
+            this.refresh(window, cx);
+        });
+    }
+
+    /// The selected files were dragged to a row.
+    fn drop_on_row(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let folder = self.entries.get(at).filter(|entry| entry.folder).map(|entry| &entry.name);
+        match (self.pressed.take(), &self.folder, folder) {
+            // Not getting past the row it started on makes it a click by an unsteady hand.
+            (Some((from, selected)), ..) if from == at => {
+                if selected {
+                    self.select(at, window.modifiers());
+                }
+            }
+            (_, Some(here), Some(folder)) => self.move_to(here.join(folder), window, cx),
+            _ => {}
+        }
+        cx.notify();
     }
 
     // ---- Editing
@@ -959,8 +1092,12 @@ impl FilesView {
         cx.notify();
     }
 
-    /// Hands the selected files over to Windows, as soon as the mouse has moved far enough to be a drag.
+    /// Hands the selected files over to Windows once they're dragged off the window.
     fn drag_out(&mut self, _: &DragMoveEvent<DraggedFiles>, window: &mut Window, cx: &mut Context<Self>) {
+        // A test would drop them on whatever is under the real mouse.
+        if cfg!(test) || dragout::over_app() {
+            return;
+        }
         cx.stop_active_drag(window);
         let entries = self.chosen();
         if let (Some(sftp), Some(folder), false) = (self.sftp.clone(), self.folder.clone(), entries.is_empty()) {
@@ -1077,9 +1214,10 @@ impl FilesView {
         let selected = self.selected.contains(&entry.name);
         let size = if entry.folder { String::new() } else { show_size(entry.size) };
         let changed = if entry.changed == 0 { String::new() } else { show_time(entry.changed) };
-        let picture = match explorer::icon(&name, entry.folder, window.scale_factor() > 1.) {
-            Some(picture) => img(picture).flex_none().size(px(16.)).into_any_element(),
-            None => icon(if entry.folder { "\u{e8b7}" } else { "\u{e8a5}" }).text_size(px(14.)).into_any_element(),
+        let picture = picture(&name, entry.folder, window);
+        let dragged = match self.selected.len() {
+            several @ 2.. if selected => count(several, "item").into(),
+            _ => name.clone(),
         };
         let kind = if entry.folder { "folder" } else { &size };
         let folder = self.folder.as_ref().filter(|_| entry.folder).map(|folder| folder.join(&entry.name));
@@ -1112,7 +1250,7 @@ impl FilesView {
                 cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
                     let selected = this.entries.get(at).is_some_and(|entry| this.selected.contains(&entry.name));
                     // One that's already selected might be the start of dragging all of them.
-                    this.pressed = Some(selected);
+                    this.pressed = Some((at, selected));
                     if !selected {
                         this.select(at, event.modifiers);
                     }
@@ -1123,7 +1261,7 @@ impl FilesView {
                 MouseButton::Right,
                 cx.listener(move |this, _, _, cx| {
                     let selected = this.entries.get(at).is_some_and(|entry| this.selected.contains(&entry.name));
-                    this.pressed = Some(selected);
+                    this.pressed = Some((at, selected));
                     if !selected {
                         this.select(at, Modifiers::default());
                     }
@@ -1131,16 +1269,9 @@ impl FilesView {
                 }),
             )
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| this.click(at, event, window, cx)))
-            .on_drag(DraggedFiles, |_, _, _, cx| cx.new(|_| gpui::EmptyView))
-            .when_some(folder, |row, folder| {
-                row.drag_over::<ExternalPaths>(|style, _, _, _| style.bg(rgb(EDGE))).on_drop(cx.listener(
-                    move |this, dropped: &ExternalPaths, window, cx| {
-                        this.upload(dropped.paths().to_vec(), folder.clone(), window, cx);
-                        // The list behind would otherwise take them too.
-                        cx.stop_propagation();
-                    },
-                ))
-            })
+            .on_drag(DraggedFiles(dragged), |dragged, _, _, cx| cx.new(|_| DragLabel(dragged.0.clone())))
+            .on_drop(cx.listener(move |this, _: &DraggedFiles, window, cx| this.drop_on_row(at, window, cx)))
+            .when_some(folder, |row, folder| takes_files(row, folder, cx))
             .context_menu(move |menu, _, cx| {
                 let one = this.read(cx).chosen().len() == 1;
                 let menu = menu
@@ -1170,6 +1301,76 @@ impl FilesView {
             let path = folder.join(&entry.name).to_string_lossy().into_owned();
             cx.write_to_clipboard(ClipboardItem::new_string(path));
         }
+    }
+
+    fn render_branch(
+        &self,
+        at: usize,
+        (path, depth): &(Remote, usize),
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let name: SharedString = folder_name(path).into();
+        let shown = self.folder.as_ref() == Some(path);
+        let inside = self.branches.get(path);
+        let arrow = match inside {
+            Some(inside) if inside.is_empty() => None,
+            Some(_) => Some("\u{e70d}"),
+            None => Some("\u{e76c}"),
+        };
+        let (toggled, opened, into) = (path.clone(), path.clone(), path.clone());
+        let row = div()
+            .id(("branch", at))
+            .flex()
+            .items_center()
+            .w_full()
+            .h(px(ROW))
+            .pl(px(2. + *depth as f32 * 14.))
+            .pr(px(8.))
+            .gap(px(6.))
+            .rounded(px(4.))
+            .map(|row| if shown { row.bg(rgb(SELECTED)) } else { row.hover(|row| row.bg(rgb(HOVER))) })
+            .role(Role::TreeItem)
+            .aria_label(name.clone())
+            .aria_selected(shown)
+            .aria_level(depth + 1)
+            .aria_expanded(inside.is_some())
+            .child(slot().id("arrow").h_full().children(arrow.map(|arrow| icon(arrow).text_size(px(9.)))).on_click(
+                cx.listener(move |this, _, window, cx| {
+                    this.toggle_branch(&toggled, window, cx);
+                    cx.stop_propagation();
+                }),
+            ))
+            .child(picture(&name, true, window))
+            .child(div().flex_1().min_w_0().truncate().child(name))
+            .on_click(cx.listener(move |this, _, window, cx| this.go(opened.clone(), Way::New, window, cx)))
+            .on_drop(cx.listener(move |this, _: &DraggedFiles, window, cx| this.move_to(into.clone(), window, cx)));
+        takes_files(row, path.clone(), cx)
+    }
+
+    fn render_tree(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let rows = self.tree_rows();
+        div()
+            .id("folders")
+            .relative()
+            .size_full()
+            .p(px(6.))
+            .track_focus(&self.tree_focus)
+            .role(Role::Tree)
+            .aria_label("Folders")
+            .on_key_down(cx.listener(Self::on_tree_key))
+            .child(
+                uniform_list(
+                    "branches",
+                    rows.len(),
+                    cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
+                        range.map(|at| this.render_branch(at, &rows[at], window, cx)).collect()
+                    }),
+                )
+                .track_scroll(&self.tree_scroll)
+                .size_full(),
+            )
+            .vertical_scrollbar(&self.tree_scroll)
     }
 
     fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1372,8 +1573,28 @@ impl FilesView {
                 cx.listener(|this, _, window, cx| this.go_forward(window, cx)),
             )
             .child(self.render_toolbar(window, cx))
-            .child(self.render_header(cx))
-            .child(self.render_list(cx))
+            .child(
+                div().flex_1().min_h_0().child(
+                    h_resizable("panes")
+                        .child(
+                            resizable_panel()
+                                .size(px(200.))
+                                .fixed()
+                                .visible(window.viewport_size().width >= px(ROOM_FOR_TREE))
+                                .child(self.render_tree(cx)),
+                        )
+                        .child(
+                            resizable_panel().child(
+                                div()
+                                    .size_full()
+                                    .flex()
+                                    .flex_col()
+                                    .child(self.render_header(cx))
+                                    .child(self.render_list(cx)),
+                            ),
+                        ),
+                ),
+            )
             .children(self.problem.clone().map(|problem| {
                 alert("problem", problem).child(Button::new("dismiss").ghost().label("Dismiss").on_click(cx.listener(
                     |this, _, _, cx| {
@@ -1424,6 +1645,33 @@ impl Focusable for FilesView {
 
 fn same(a: &Option<Arc<SftpSession>>, b: &Option<Arc<SftpSession>>) -> bool {
     a.as_ref().map(Arc::as_ptr) == b.as_ref().map(Arc::as_ptr)
+}
+
+/// The top folder has no name of its own.
+fn folder_name(path: &Remote) -> String {
+    if *path == "/" { "/".into() } else { sftp::file_name(path) }
+}
+
+fn picture(name: &str, folder: bool, window: &Window) -> AnyElement {
+    match explorer::icon(name, folder, window.scale_factor() > 1.) {
+        Some(picture) => img(picture).flex_none().size(px(16.)).into_any_element(),
+        None => icon(if folder { "\u{e8b7}" } else { "\u{e8a5}" }).text_size(px(14.)).into_any_element(),
+    }
+}
+
+/// Lets files be dropped on a folder's row. The ones from this PC are uploaded there.
+fn takes_files(
+    row: gpui::Stateful<gpui::Div>,
+    folder: Remote,
+    cx: &mut Context<FilesView>,
+) -> gpui::Stateful<gpui::Div> {
+    row.drag_over::<DraggedFiles>(|style, _, _, _| style.bg(rgb(EDGE)))
+        .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(rgb(EDGE)))
+        .on_drop(cx.listener(move |this, dropped: &ExternalPaths, window, cx| {
+            this.upload(dropped.paths().to_vec(), folder.clone(), window, cx);
+            // The list behind would otherwise take them too.
+            cx.stop_propagation();
+        }))
 }
 
 fn count(number: usize, thing: &str) -> String {
@@ -1520,5 +1768,216 @@ mod tests {
         assert!(edit.due());
         edit.sent = edit.found;
         assert!(!edit.due() && !edit.unsaved());
+    }
+    /// A files tab on a folder of this PC, for clicking around in.
+    struct Tab {
+        server: Folder,
+        files: Entity<FilesView>,
+        // Its threads do the server's side.
+        _runtime: tokio::runtime::Runtime,
+    }
+
+    fn open_tab(cx: &mut gpui::TestAppContext, names: &[&str]) -> (Tab, gpui::AnyWindowHandle) {
+        cx.executor().allow_parking();
+        cx.update(crate::app::init);
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let server = Folder::new();
+        for name in names {
+            match name.strip_suffix('/') {
+                Some(folder) => std::fs::create_dir_all(server.0.join(folder)).unwrap(),
+                None => _ = server.write(name, name),
+            }
+        }
+        let sftp = runtime.block_on(crate::sftp::tests::connect(&server, u64::MAX));
+        let link = Arc::new(Link::new(Some(sftp)));
+        let target = crate::ssh::Target {
+            host: "127.0.0.1".into(),
+            port: 1,
+            known_key: None,
+            username: None,
+            sign_in: crate::ssh::SignIn::Ask,
+        };
+        let handle = runtime.handle().clone();
+        let mut files = None;
+        let window = cx.add_window(|window, cx| {
+            let terminal = cx.new(|cx| TerminalView::new(Arc::new(target.into()), None, &handle, cx));
+            let view = cx.new(|cx| FilesView::new(terminal, link, handle, false, window, cx));
+            view.update(cx, |view, cx| view.check_link(window, cx));
+            files = Some(view.clone());
+            gpui_component::Root::new(view, window, cx)
+        });
+        (Tab { server, files: files.unwrap(), _runtime: runtime }, window.into())
+    }
+
+    impl Tab {
+        /// Waits for the server, which works on threads of its own.
+        fn settle(&self, cx: &mut gpui::VisualTestContext) {
+            for _ in 0..1000 {
+                cx.run_until_parked();
+                if self.files.read_with(cx, |files, _| files.doing.is_empty()) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            panic!("the server never answered");
+        }
+
+        fn row(&self, at: usize, cx: &gpui::VisualTestContext) -> gpui::Point<gpui::Pixels> {
+            self.files.read_with(cx, |files, _| place_of(&files.scroll, at))
+        }
+
+        fn branch(&self, at: usize, cx: &gpui::VisualTestContext) -> gpui::Point<gpui::Pixels> {
+            self.files.read_with(cx, |files, _| place_of(&files.tree_scroll, at))
+        }
+
+        /// The tree as text, indented, with the folder shown marked.
+        fn tree(&self, cx: &gpui::VisualTestContext) -> Vec<String> {
+            self.files.read_with(cx, |files, _| {
+                let rows = files.tree_rows();
+                let shown = files.place_in_tree(&rows);
+                let line = |(at, (path, depth)): (usize, &(Remote, usize))| {
+                    let mark = if Some(at) == shown { "*" } else { "" };
+                    format!("{}{}{mark}", " ".repeat(*depth), folder_name(path))
+                };
+                rows.iter().enumerate().map(line).collect()
+            })
+        }
+
+        fn selected(&self, cx: &gpui::VisualTestContext) -> Vec<String> {
+            self.files.read_with(cx, |files, _| files.chosen().iter().map(|entry| entry.name.to_string()).collect())
+        }
+
+        fn there(&self, folder: &str) -> Vec<String> {
+            let all = std::fs::read_dir(self.server.0.join(folder)).unwrap();
+            let mut names: Vec<_> = all.map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
+            names.sort();
+            names
+        }
+
+        fn drag(
+            &self,
+            from: gpui::Point<gpui::Pixels>,
+            to: gpui::Point<gpui::Pixels>,
+            modifiers: Modifiers,
+            cx: &mut gpui::VisualTestContext,
+        ) {
+            cx.simulate_mouse_down(from, MouseButton::Left, modifiers);
+            // The first move starts the drag.
+            cx.simulate_mouse_move(from + gpui::point(px(3.), px(1.)), MouseButton::Left, modifiers);
+            cx.simulate_mouse_move(to, MouseButton::Left, modifiers);
+            cx.simulate_mouse_up(to, MouseButton::Left, modifiers);
+            self.settle(cx);
+        }
+
+        /// A click by a hand that isn't quite still.
+        fn shaky_click(&self, at: usize, modifiers: Modifiers, cx: &mut gpui::VisualTestContext) {
+            let place = self.row(at, cx);
+            self.drag(place, place + gpui::point(px(5.), px(2.)), modifiers, cx);
+        }
+    }
+
+    fn place_of(list: &UniformListScrollHandle, at: usize) -> gpui::Point<gpui::Pixels> {
+        list.0.borrow().base_handle.bounds().origin + gpui::point(px(60.), px(ROW * (at as f32 + 0.5)))
+    }
+
+    #[gpui::test]
+    fn several_can_be_deleted(cx: &mut gpui::TestAppContext) {
+        let (tab, window) = open_tab(cx, &["a.txt", "b.txt", "c.txt", "d.txt", "dir/in.txt"]);
+        let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+        tab.settle(cx);
+        // The folder comes first.
+        tab.shaky_click(0, Modifiers::default(), cx);
+        for at in [1, 2, 4] {
+            tab.shaky_click(at, Modifiers::control(), cx);
+        }
+        assert_eq!(tab.selected(cx), ["dir", "a.txt", "b.txt", "d.txt"]);
+        tab.shaky_click(2, Modifiers::control(), cx);
+        assert_eq!(tab.selected(cx), ["dir", "a.txt", "d.txt"]);
+
+        cx.simulate_keystrokes("delete");
+        cx.simulate_keystrokes("escape");
+        tab.settle(cx);
+        assert_eq!(tab.there("").len(), 5, "that was only asked");
+
+        cx.simulate_keystrokes("delete");
+        cx.simulate_keystrokes("enter");
+        cx.simulate_event(gpui::KeyUpEvent { keystroke: gpui::Keystroke::parse("enter").unwrap() });
+        tab.settle(cx);
+        assert_eq!(tab.there(""), ["b.txt", "c.txt"]);
+    }
+
+    #[gpui::test]
+    fn dragging_moves_files_between_folders(cx: &mut gpui::TestAppContext) {
+        let (tab, window) = open_tab(cx, &["one/", "two/b.txt", "a.txt", "b.txt", "c.txt"]);
+        let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+        tab.settle(cx);
+        let none = Modifiers::default();
+        cx.simulate_click(tab.row(2, cx), none);
+        cx.simulate_click(tab.row(3, cx), Modifiers::shift());
+        tab.drag(tab.row(3, cx), tab.row(4, cx), none, cx);
+        assert_eq!(tab.there("").len(), 5, "a file can't have files in it");
+        tab.drag(tab.row(2, cx), tab.row(0, cx), none, cx);
+        assert_eq!(tab.there("one"), ["a.txt", "b.txt"]);
+        assert_eq!(tab.there(""), ["c.txt", "one", "two"]);
+
+        // The tree has the top folder, then the two in it.
+        tab.drag(tab.row(0, cx), tab.branch(1, cx), none, cx);
+        assert_eq!(tab.there(""), ["c.txt", "one", "two"], "a folder can't go in itself");
+        tab.drag(tab.row(0, cx), tab.branch(2, cx), none, cx);
+        assert_eq!(
+            (tab.there(""), tab.there("two")),
+            (vec!["c.txt".into(), "two".into()], vec!["b.txt".into(), "one".into()])
+        );
+
+        // Never over something with the same name.
+        cx.simulate_click(tab.branch(1, cx), none);
+        tab.settle(cx);
+        tab.server.write("b.txt", "precious");
+        tab.drag(tab.row(1, cx), tab.branch(0, cx), none, cx);
+        assert_eq!(tab.server.read("b.txt"), "precious");
+        assert!(tab.files.read_with(cx, |files, _| files.problem.is_some()));
+    }
+
+    #[gpui::test]
+    fn the_tree_follows_along(cx: &mut gpui::TestAppContext) {
+        let (tab, window) = open_tab(cx, &["home/sam/docs/", "home/sam/.config/app/", "home/kim/", "Etc/", "a.txt"]);
+        let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+        tab.settle(cx);
+        assert_eq!(tab.tree(cx), ["/*", " Etc", " home"]);
+
+        let go = |to: &str, cx: &mut gpui::VisualTestContext| {
+            let to = Remote::from(to);
+            cx.update(|window, cx| tab.files.update(cx, |files, cx| files.go(to, Way::New, window, cx)));
+            tab.settle(cx);
+        };
+        go("/home/sam", cx);
+        assert_eq!(tab.tree(cx), ["/", " Etc", " home", "  kim", "  sam*", "   docs"]);
+        // Hidden ones only show on the way to the folder that's open.
+        go("/home/sam/.config", cx);
+        assert_eq!(tab.tree(cx), ["/", " Etc", " home", "  kim", "  sam", "   .config*", "    app", "   docs"]);
+
+        cx.simulate_click(tab.branch(3, cx), Modifiers::default());
+        tab.settle(cx);
+        assert_eq!(tab.tree(cx), ["/", " Etc", " home", "  kim*", "  sam", "   docs"]);
+        cx.simulate_keystrokes("up");
+        tab.settle(cx);
+        cx.simulate_keystrokes("left");
+        tab.settle(cx);
+        assert_eq!(tab.tree(cx), ["/", " Etc", " home*"]);
+
+        // From this PC, onto a folder that isn't the one open.
+        let pc = Folder::new();
+        let paths = ExternalPaths([pc.write("new.txt", "hello")].into_iter().collect());
+        let position = tab.branch(1, cx);
+        cx.simulate_event(gpui::FileDropEvent::Entered { position, paths });
+        cx.simulate_event(gpui::FileDropEvent::Submit { position });
+        tab.settle(cx);
+        assert_eq!(tab.server.read("Etc/new.txt"), "hello");
+
+        // Changes made elsewhere show up in every open branch.
+        std::fs::create_dir(tab.server.0.join("var")).unwrap();
+        cx.simulate_keystrokes("f5");
+        tab.settle(cx);
+        assert_eq!(tab.tree(cx), ["/", " Etc", " home*", " var"]);
     }
 }

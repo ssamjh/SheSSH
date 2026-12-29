@@ -9,7 +9,8 @@ use gpui::{
     MouseButton, NoAction, Role, ScrollHandle, SharedString, UniformListScrollHandle, Window, WindowControlArea,
     actions, canvas, div, img, point, prelude::*, px, rgb,
 };
-use gpui_component::button::{Button, ButtonVariant, ButtonVariants};
+use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::dialog::{DialogAction, DialogClose, DialogFooter};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{Icon, IconName, Theme, ThemeMode, WindowExt};
@@ -848,6 +849,7 @@ fn find_target(all: &Connections, id: Id) -> Option<Target> {
     })
 }
 
+/// Enter cancels, unless the action's button is given the focus. That's what this returns.
 pub fn confirm(
     title: String,
     description: &'static str,
@@ -855,21 +857,28 @@ pub fn confirm(
     window: &mut Window,
     cx: &mut App,
     then: impl Fn(&mut Window, &mut App) + 'static,
-) {
+) -> FocusHandle {
     let then = std::rc::Rc::new(then);
+    let focus = cx.focus_handle();
+    let button = focus.clone();
     window.open_alert_dialog(cx, move |dialog, _, _| {
         let then = then.clone();
         dialog
             .title(title.clone())
             .description(description)
-            .show_cancel(true)
-            .ok_text(action)
-            .ok_variant(ButtonVariant::Danger)
+            .footer(
+                DialogFooter::new()
+                    .child(div().child(DialogClose::new().trigger(|button| button.label("Cancel"))))
+                    .child(div().child(
+                        DialogAction::new().child(Button::new("ok").danger().label(action).track_focus(&button)),
+                    )),
+            )
             .on_ok(move |_, window, cx| {
                 then(window, cx);
                 true
             })
     });
+    focus
 }
 
 const UNSAVED: &str = "The latest changes haven't reached the server, and will be lost.";

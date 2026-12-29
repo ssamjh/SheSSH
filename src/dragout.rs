@@ -25,7 +25,10 @@ use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
 use windows::Win32::UI::Shell::*;
-use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, GetMessageW, MSG, PostThreadMessageW, WM_NULL};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, GetCursorPos, GetMessageW, GetWindowThreadProcessId, MSG, PostThreadMessageW, WM_NULL,
+    WindowFromPoint,
+};
 use windows::core::{BOOL, HRESULT, Ref, Result, implement};
 
 use crate::explorer::file_time;
@@ -38,6 +41,16 @@ pub struct Source {
     pub runtime: Handle,
     pub folder: Remote,
     pub entries: Vec<Entry>,
+}
+
+/// Whether the mouse is over this app, and not past its edge or over something in front of it.
+pub fn over_app() -> bool {
+    let (mut mouse, mut process) = (POINT::default(), 0);
+    unsafe {
+        let _ = GetCursorPos(&mut mouse);
+        GetWindowThreadProcessId(WindowFromPoint(mouse), Some(&mut process));
+    }
+    process == std::process::id()
 }
 
 /// Hands a drag that has just begun over to Windows. It answers once everything has been copied,

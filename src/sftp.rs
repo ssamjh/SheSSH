@@ -128,6 +128,28 @@ pub fn parent(path: &Remote) -> Remote {
     Remote::from(&path[..end.max(1).min(path.len())])
 }
 
+/// A folder and all the ones it's in, up to the top.
+pub fn up_from(path: &Remote) -> impl Iterator<Item = Remote> + use<> {
+    std::iter::successors(Some(path.clone()), |path| Some(parent(path)).filter(|above| above != path))
+}
+
+/// The folders among what's in a folder, as full paths in order of name.
+pub fn folders(path: &Remote, entries: &[Entry]) -> Vec<Remote> {
+    let mut names: Vec<_> = entries.iter().filter(|entry| entry.folder).map(|entry| &entry.name).collect();
+    names.sort_by_cached_key(|name| name.to_string_lossy().to_lowercase());
+    names.into_iter().map(|name| path.join(name)).collect()
+}
+
+/// The folders inside each of these. Any that can't be opened are left out.
+pub async fn look_in(sftp: Arc<SftpSession>, paths: Vec<Remote>) -> Vec<(Remote, Vec<Remote>)> {
+    let looks = paths.into_iter().map(|path| {
+        let sftp = sftp.clone();
+        async move { list(&sftp, &path).await.ok().map(|entries| (folders(&path, &entries), path)) }
+    });
+    let found: Vec<_> = stream::iter(looks).buffer_unordered(COPIES).collect().await;
+    found.into_iter().flatten().map(|(inside, path)| (path, inside)).collect()
+}
+
 // ---- Copying
 
 enum Way {
@@ -660,6 +682,15 @@ pub async fn rename(sftp: Arc<SftpSession>, from: Remote, to: Remote) -> Result<
         return Err("There's already something with that name.".into());
     }
     sftp.rename(from, to).await.map_err(explain)
+}
+
+/// Moves things from one folder to another, stopping at the first that can't be.
+pub async fn move_to(sftp: Arc<SftpSession>, from: Remote, names: Vec<Remote>, to: Remote) -> Result<()> {
+    for name in names {
+        let moved = rename(sftp.clone(), from.join(&name), to.join(&name)).await;
+        moved.map_err(|why| format!("{}: {why}", name.to_string_lossy()))?;
+    }
+    Ok(())
 }
 
 /// The full path of a folder, which may be given relative to the one signed in to.
